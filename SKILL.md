@@ -10,7 +10,9 @@ race meetings, race cards, public pool odds, results/dividends, football
 matches/odds/results, Mark Six draws. Examples write the CLI as `$HKJC`,
 set once from the repo root with `HKJC=./bin/hkjc`.
 App/system breakdown: [docs/BREAKDOWN.md](docs/BREAKDOWN.md);
-method: [docs/METHOD.md](docs/METHOD.md).
+method: [docs/METHOD.md](docs/METHOD.md). To continue *developing* this
+CLI, read [AGENTS.md](AGENTS.md) first (boundaries, architecture,
+breakage playbook).
 
 **Hard scope:** no betting-account login, no bet placement, no eWallet/FPS/
 payment, no account opening/management, no personal data. Those app parts

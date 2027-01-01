@@ -78,5 +78,69 @@ class TestLive(unittest.TestCase):
         self.assertFalse(rec["betting"])
 
 
+
+class TestFixtures(unittest.TestCase):
+    """fixtures/*.jsonl are trimmed real outputs (2027-01-01); every line
+    must stay valid JSON with a type field. See fixtures/README.md."""
+
+    def test_fixtures_valid_jsonl(self):
+        fx = sorted((ROOT / "fixtures").glob("*.jsonl"))
+        self.assertGreaterEqual(len(fx), 7)
+        for path in fx:
+            lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertTrue(lines, path.name)
+            for ln in lines:
+                rec = json.loads(ln)
+                self.assertIn("type", rec, path.name)
+
+
+class TestParsers(unittest.TestCase):
+    """bin/hkjc has no .py suffix; load it as a module to unit-test the
+    pure helpers without network. Command functions emit to stdout and
+    call gql()/_fetch(); monkeypatch those in tests, never hit network."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("hkjc_cli", str(HKJC))
+        spec = importlib.util.spec_from_loader("hkjc_cli", loader)
+        cls.m = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.m)
+
+    def test_num(self):
+        self.assertEqual(self.m.num("75.50"), 75.5)
+        self.assertEqual(self.m.num("11"), 11)
+        self.assertIsNone(self.m.num(None))
+
+    def test_validators(self):
+        self.assertEqual(self.m.v_venue("st"), "ST")
+        with self.assertRaises(self.m.BadInput):
+            self.m.v_venue("XX")
+        with self.assertRaises(self.m.BadInput):
+            self.m.v_date("2027-13-01")
+        with self.assertRaises(self.m.BadInput):
+            self.m.v_race(99)
+
+    def test_next_marksix_is_tue_thu_sat(self):
+        rec = self.m.next_marksix({"draw_date": "2026-12-27"})  # a Sunday
+        self.assertTrue(rec["derived"])
+        self.assertIn(rec["weekday"], ("Tue", "Thu", "Sat"))
+
+    def test_fixture_month_parses_calendar_html(self):
+        html = ('<td class="calendar"><span class="f_fs14">6</span>'
+                '<img alt="HV"><img alt="N"> (9)</td>')
+        orig = self.m._fetch
+        self.m._fetch = lambda url, body=None: html
+        try:
+            out = self.m.fixture_month(2027, 1)
+        finally:
+            self.m._fetch = orig
+        self.assertEqual(out[0]["date"], "2027-01-06")
+        self.assertEqual(out[0]["venue"], "HV")
+        self.assertEqual(out[0]["session"], "night")
+        self.assertEqual(out[0]["races"], 9)
+
+
 if __name__ == "__main__":
     unittest.main()

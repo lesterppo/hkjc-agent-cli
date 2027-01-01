@@ -1,0 +1,33 @@
+# hkjc-agent-cli
+
+> Agent-native, read-only, keyless CLI for HKJC public information
+> (race meetings, cards, public pool odds, results/dividends, football,
+> Mark Six) plus a sanitized breakdown of the HKJC Classic 3-in-1 app.
+> Unofficial. No login, no betting, no account/payment operations.
+
+## Start here
+
+- [AGENTS.md](AGENTS.md): continuation guide — boundaries, repo map,
+  run/test, output contract, how to add a command, breakage playbook
+- [SKILL.md](SKILL.md): agent usage contract — commands, record types,
+  operating rules, provenance/licensing
+- [README.md](README.md): human overview, samples, discovery summary
+
+## Docs
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): data flow,
+  command-to-operation map, GraphQL document inventory, parsing notes,
+  error taxonomy
+- [docs/BREAKDOWN.md](docs/BREAKDOWN.md): sanitized Classic 3-in-1
+  app breakdown summary
+- [docs/METHOD.md](docs/METHOD.md): reverse-engineering tools, versions,
+  coverage
+- [docs/ROADMAP.md](docs/ROADMAP.md): known limits, candidate work,
+  out-of-scope list
+- [fixtures/README.md](fixtures/README.md): trimmed sample outputs for
+  offline development
+
+## Code
+
+- `bin/hkjc`: entire CLI, stdlib-only Python 3, JSONL stdout, exit 0/1/2
+- `tests/test_hkjc.py`: offline tests; live test behind HKJC_LIVE_TESTS=1

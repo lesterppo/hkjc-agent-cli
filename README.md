@@ -106,6 +106,16 @@ python3 -m unittest discover -s tests -v            # offline tests
 HKJC_LIVE_TESTS=1 python3 -m unittest discover -s tests -v   # + one live status call
 ```
 
+## For AI agents / continuing development
+
+Start with [AGENTS.md](AGENTS.md) — boundaries, repo map, output contract,
+how to add a command, and the upstream-breakage playbook — then
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the command-to-operation
+map and [docs/ROADMAP.md](docs/ROADMAP.md) for known limits and next work.
+[llms.txt](llms.txt) indexes everything; `fixtures/` holds trimmed sample
+outputs for offline development. To *use* the CLI as an agent, read
+[SKILL.md](SKILL.md).
+
 ## License
 
 MIT — see [LICENSE](LICENSE). HKJC, Classic 3-in-1, Racing Touch, Mark Six

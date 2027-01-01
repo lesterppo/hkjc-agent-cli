@@ -5,7 +5,6 @@ __pycache__/
 *.aab
 *.dex
 *.so
-fixtures/
 deep/
 recon/
 *.log
