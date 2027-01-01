@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.cache/
+*.apk
+*.aab
+*.dex
+*.so
+fixtures/
+deep/
+recon/
+*.log
+.DS_Store

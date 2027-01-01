@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""hkjc — agent-native, read-only HKJC public information CLI.
+
+Keyless, stdlib-only. Public surfaces of the HKJC Classic 3-in-1 app /
+eWin website: racing meetings, race cards, public pool odds, results and
+dividends, football matches/odds, Mark Six results. NO login, NO betting,
+NO account/payment operations exist in this tool by design.
+
+Output contract: one minified JSON record per line on stdout; diagnostics
+as minified JSON on stderr. Exit 0 ok, 1 upstream failure, 2 bad input.
+--help is plain text (exception).
+
+Query documents: the HKJC GraphQL endpoint only accepts whitelisted
+documents, effectively verbatim. raceMeetings/resultMeetings/marksixResult
+documents were reconstructed 2027-01-01 from HKJC's public frontend bundle
+(bet.hkjc.com/static/js/main.*.js); racing/football documents are from
+Bobosky2005/hkjc-api (MIT License, (c) 2025 Bobosky2005 — permission notice
+in SKILL.md). On WHITELIST_ERROR, re-capture from the current bundle.
+"""
+import argparse, gzip, hashlib, json, os, re, sys, time
+import urllib.request, urllib.error
+from datetime import date, datetime, timedelta, timezone
+
+GQL_URL = "https://info.cld.hkjc.com/graphql/base/"
+FIXTURE_URL = "https://racing.hkjc.com/en-us/local/information/fixture?calyear=%d&calmonth=%02d"
+HKT = timezone(timedelta(hours=8))
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+VENUES = {"ST": "Sha Tin", "HV": "Happy Valley"}
+RACING_TYPES = ["WIN","PLA","QIN","QPL","CWA","CWB","CWC","IWN","FCT","TCE","TRI","FF","QTT","DBL","TBL","DT","TT","SixUP"]
+FB_TYPES = ["HAD","HHA","HDC","HIL","FHL","CHL","CRS","FTS","TTG","OOE","FGS","AGS","NGS","HFT","MSP","NTS","ENT"]
+_last_req = [0.0]
+
+# --- whitelisted GraphQL documents (see module docstring for provenance) ---
+Q_RACE_MEETINGS = 'fragment raceFragment on Race {\n    id\n    no\n    status\n    raceName_en\n    raceName_ch\n    postTime\n    country_en\n    country_ch\n    distance\n    wageringFieldSize\n    go_en\n    go_ch\n    ratingType\n    raceTrack {\n      description_en\n      description_ch\n    }\n    raceCourse {\n      description_en\n      description_ch\n      displayCode\n    }\n    claCode\n    raceClass_en\n    raceClass_ch\n    judgeSigns {\n      value_en\n    }\n  }\n        fragment racingBlockFragment on RaceMeeting {\n    jpEsts: pmPools(oddsTypes: [WIN,PLA,TCE,TRI,FF,QTT,DT,TT,SixUP], filters: ["jackpot", "estimatedDividend"]) {\n      leg {\n        number\n        races\n      }\n      oddsType\n      jackpot\n      estimatedDividend\n      mergedPoolId\n    }\n    poolInvs: pmPools(oddsTypes: [WIN,PLA,QIN,QPL,CWA,CWB,CWC,IWN,FCT,TCE,TRI,FF,QTT,DBL,TBL,DT,TT,SixUP]) {\n      id\n      leg {\n        races\n      }\n    }\n    penetrometerReadings(filters:["first"]) {\n      reading\n      readingTime\n    }\n    hammerReadings(filters:["first"]) {\n      reading\n      readingTime\n    }\n    changeHistories(filters:["top3"]) {\n      type\n      time\n      raceNo\n      runnerNo\n      horseName_ch\n      horseName_en\n      jockeyName_ch\n      jockeyName_en\n      scratchHorseName_ch\n      scratchHorseName_en\n      handicapWeight\n      scrResvIndicator\n    }\n  }\n        query raceMeetings($date: String, $venueCode: String) {\n            timeOffset {\n              rc\n            }\n            activeMeetings : raceMeetings\n            {\n              id\n              venueCode\n              date\n              status\n              races {\n                no\n                postTime\n                status\n                wageringFieldSize\n              }\n              poolInvs: pmPools(oddsTypes: [WIN,PLA,QIN,QPL,CWA,CWB,CWC,IWN,FCT,TCE,TRI,FF,QTT,DBL,TBL,DT,TT,SixUP]) {\n                status\n              }\n            }\n            raceMeetings(date: $date, venueCode: $venueCode)\n            {\n              id\n              status\n              venueCode\n              date\n              totalNumberOfRace\n              currentNumberOfRace\n              dateOfWeek\n              meetingType\n              totalInvestment\n              country {\n                code\n                namech\n                nameen\n                seq\n              }\n              races {\n                ...raceFragment\n                runners {\n                    id\n                    no\n                    standbyNo\n                    status\n                    name_ch\n                    name_en\n                    horse {\n                      id\n                      code\n                    }\n                    color\n                    barrierDrawNumber\n                    handicapWeight\n                    currentWeight\n                    currentRating\n                    internationalRating\n                    gearInfo\n                    racingColorFileName\n                    allowance\n                    trainerPreference\n                    last6run\n                    saddleClothNo\n                    trumpCard\n                    priority\n                    finalPosition\n                    deadHeat\n                    winOdds\n                    jockey {\n                      code\n                      name_en\n                      name_ch\n                    }\n                    trainer {\n                      code\n                      name_en\n                      name_ch\n                    }\n                }\n              }\n              obSt: pmPools(oddsTypes: [WIN, PLA]) {\n                leg {\n                  races\n                }\n                oddsType\n                comingleStatus\n              }\n              poolInvs: pmPools(oddsTypes: [WIN,PLA,QIN,QPL,CWA,CWB,CWC,IWN,FCT,TCE,TRI,FF,QTT,DBL,TBL,DT,TT,SixUP]) {\n                id\n                leg {\n                  number\n                  races\n                }\n                status\n                sellStatus\n                oddsType\n                investment\n                mergedPoolId\n                lastUpdateTime\n              }\n              ...racingBlockFragment\n              pmPools(oddsTypes: []) {\n                id\n              }\n              jkcInstNo : foPools(oddsTypes: [JKC], filters: ["top"]) {\n                instNo\n              }\n              tncInstNo : foPools(oddsTypes: [TNC], filters: ["top"]) {\n                instNo\n              }\n            }\n        }'
+Q_RACING_ODDS = 'query racing($date: String, $venueCode: String, $oddsTypes: [OddsType], $raceNo: Int) {\n  raceMeetings(date: $date, venueCode: $venueCode) {\n    pmPools(oddsTypes: $oddsTypes, raceNo: $raceNo) {\n      id\n      status\n      sellStatus\n      oddsType\n      lastUpdateTime\n      guarantee\n      minTicketCost\n      name_en\n      name_ch\n      leg {\n        number\n        races\n      }\n      cWinSelections {\n        composite\n        name_ch\n        name_en\n        starters\n      }\n      oddsNodes {\n        combString\n        oddsValue\n        hotFavourite\n        oddsDropValue\n        bankerOdds {\n          combString\n          oddsValue\n        }\n      }\n    }\n  }\n}'
+Q_RACING_POOLS = 'query racing($date: String, $venueCode: String, $oddsTypes: [OddsType], $raceNo: Int) {\n  raceMeetings(date: $date, venueCode: $venueCode) {\n    totalInvestment\n    poolInvs: pmPools(oddsTypes: $oddsTypes, raceNo: $raceNo) {\n      id\n      leg {\n        number\n        races\n      }\n      status\n      sellStatus\n      oddsType\n      investment\n      mergedPoolId\n      lastUpdateTime\n    }\n  }\n}'
+Q_RESULT_MEETINGS = 'fragment racingFoPoolFragment on RacingFoPool {\n    instNo\n    poolId\n    oddsType\n    status\n    sellStatus\n    otherSelNo\n    inplayUpTo\n    expStartDateTime\n    expStopDateTime\n    raceStopSellNo\n    raceStopSellStatus\n    includeRaces\n    excludeRaces\n    lastUpdateTime\n    selections {\n      order\n      number\n      code\n      name_en\n      name_ch\n      scheduleRides\n      remainingRides\n      points\n      lineId\n      combId\n      combStatus\n      openOdds\n      prevOdds\n      currentOdds\n      results {\n        raceNo\n        points\n        point1st\n        point2nd\n        point3rd\n        dhRmk1st\n        dhRmk2nd\n        dhRmk3rd\n        count1st\n        count2nd\n        count3rd\n        count4th\n        numerator4th\n        denominator4th\n      }\n    }\n    otherSelections {\n      order\n      code\n      name_en\n      name_ch\n      scheduleRides\n      remainingRides\n      points\n      results {\n        raceNo\n        points\n        point1st\n        point2nd\n        point3rd\n        dhRmk1st\n        dhRmk2nd\n        dhRmk3rd\n        count1st\n        count2nd\n        count3rd\n        count4th\n        numerator4th\n        denominator4th\n      }\n    }\n  }\n  query resultMeetings($date: String, $venueCode: String, $foOddsTypes: [OddsType], $foFilter: [String], $resultOddsType: [OddsType]) {\n      raceMeetings(date: $date, venueCode: $venueCode)\n      {\n        id\n        resPools: pmPools(oddsTypes: $resultOddsType) {\n          leg {\n            number\n            races\n          }\n          status\n          oddsType\n          name_en\n          name_ch\n          lastUpdateTime\n          dividends (officialOnly: true) {\n            winComb\n            type\n            div\n            seq\n            status\n            guarantee\n            partial\n            partialUnit\n          }\n          cWinSelections {\n            composite\n            name_ch\n            name_en\n            starters\n          }\n        }\n        foPools(oddsTypes: $foOddsTypes, filters: $foFilter) {\n          ...racingFoPoolFragment\n        }\n      }\n  }'
+Q_MATCH_LIST = 'query matchList($startIndex: Int, $endIndex: Int,$startDate: String, $endDate: String, $matchIds: [String], $tournIds: [String], $fbOddsTypes: [FBOddsType]!, $fbOddsTypesM: [FBOddsType]!, $inplayOnly: Boolean, $featuredMatchesOnly: Boolean, $frontEndIds: [String], $earlySettlementOnly: Boolean, $showAllMatch: Boolean) {\n    matches(startIndex: $startIndex,endIndex: $endIndex, startDate: $startDate, endDate: $endDate, matchIds: $matchIds, tournIds: $tournIds, fbOddsTypes: $fbOddsTypesM, inplayOnly: $inplayOnly, featuredMatchesOnly: $featuredMatchesOnly, frontEndIds: $frontEndIds, earlySettlementOnly: $earlySettlementOnly, showAllMatch: $showAllMatch) {\n      id\n      frontEndId\n      matchDate\n      kickOffTime\n      status\n      updateAt\n      sequence\n      esIndicatorEnabled\n      homeTeam {\n        id\n        name_en\n        name_ch\n      }\n      awayTeam {\n        id\n        name_en\n        name_ch\n      }\n      tournament {\n        id\n        frontEndId\n        nameProfileId\n        isInteractiveServiceAvailable\n        code\n        name_en\n        name_ch\n      }\n      isInteractiveServiceAvailable\n      inplayDelay\n      venue {\n        code\n        name_en\n        name_ch\n      }\n      tvChannels {\n        code\n        name_en\n        name_ch\n      }\n      liveEvents {\n        id\n        code\n      }\n      featureStartTime\n      featureMatchSequence\n      poolInfo {\n        normalPools\n        inplayPools\n        sellingPools\n        ntsInfo\n        entInfo\n        definedPools\n      }\n      runningResult {\n        homeScore\n        awayScore\n        corner\n        homeCorner\n        awayCorner\n      }\n      runningResultExtra {\n        homeScore\n        awayScore\n        corner\n        homeCorner\n        awayCorner\n      }\n      adminOperation {\n        remark {\n          typ\n        }\n      }\n      foPools(fbOddsTypes: $fbOddsTypes) {\n        id\n        status\n        oddsType\n        instNo\n        inplay\n        name_ch\n        name_en\n        updateAt\n        expectedSuspendDateTime\n        lines {\n          lineId\n          status\n          condition\n          main\n          combinations {\n            combId\n            str\n            status\n            offerEarlySettlement\n            currentOdds\n            selections {\n              selId\n              str\n              name_ch\n              name_en\n            }\n          }\n        }\n      }\n    }\n  }'
+Q_MATCH_RESULTS = 'query matchResults($startDate: String, $endDate: String, $startIndex: Int,$endIndex: Int,$teamId: String) {\n    timeOffset {\n    fb\n    }\n    matchNumByDate(startDate: $startDate, endDate: $endDate, teamId: $teamId) {\n    total\n    }\n    matches: matchResult(startDate: $startDate, endDate: $endDate, startIndex: $startIndex,endIndex: $endIndex, teamId: $teamId) {\n    id\n    status\n    frontEndId\n    matchDayOfWeek\n    matchNumber\n    matchDate\n    kickOffTime\n    sequence\n    homeTeam {\n        id\n        name_en\n        name_ch\n    }\n    awayTeam {\n        id\n        name_en\n        name_ch\n    }\n    tournament {\n        code\n        name_en\n        name_ch\n    }\n    results {\n        homeResult\n        awayResult\n        ttlCornerResult\n        resultConfirmType\n        payoutConfirmed\n        stageId\n        resultType\n        sequence\n    }\n    poolInfo {\n        payoutRefundPools\n        refundPools\n        ntsInfo\n        entInfo\n        definedPools\n        ngsInfo {\n        str\n        name_en\n        name_ch\n        instNo\n        }\n        agsInfo {\n        str\n        name_en\n        name_ch\n        }\n    }\n    }\n}'
+Q_MARKSIX = 'fragment lotteryDrawsFragment on LotteryDraw {\n    id\n    year\n    no\n    openDate\n    closeDate\n    drawDate\n    status\n    snowballCode\n    snowballName_en\n    snowballName_ch\n    lotteryPool {\n      sell\n      status\n      totalInvestment\n      jackpot\n      unitBet\n      estimatedPrize\n      derivedFirstPrizeDiv\n      lotteryPrizes {\n        type\n        winningUnit\n        dividend\n      }\n    }\n    drawResult {\n      drawnNo\n      xDrawnNo\n    }\n  }\n        query marksixResult($lastNDraw: Int, $startDate: String, $endDate: String, $drawType: LotteryDrawType) {\n            lotteryDraws(lastNDraw: $lastNDraw, startDate: $startDate, endDate: $endDate, drawType: $drawType) {\n              ...lotteryDrawsFragment\n            }\n        }'
+
+class BadInput(Exception): pass
+class Upstream(Exception): pass
+
+def emit(rec):
+    sys.stdout.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+def diag(obj):
+    sys.stderr.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+def _throttle():
+    wait = 0.6 - (time.time() - _last_req[0])
+    if wait > 0:
+        time.sleep(wait)
+    _last_req[0] = time.time()
+
+def _cache_path(key):
+    d = os.environ.get("HKJC_CACHE_DIR") or os.path.expanduser("~/.cache/hkjc")
+    return os.path.join(d, hashlib.sha256(key.encode()).hexdigest()[:24] + ".json")
+
+def _fetch(url, body=None):
+    """GET/POST with 30s disk cache (HKJC_NO_CACHE=1 disables). Returns text."""
+    key = url + "|" + (body.decode() if body else "")
+    ttl = float(os.environ.get("HKJC_CACHE_TTL", "30"))
+    if not os.environ.get("HKJC_NO_CACHE") and ttl > 0:
+        p = _cache_path(key)
+        try:
+            if time.time() - os.path.getmtime(p) < ttl:
+                with open(p, encoding="utf-8") as f:
+                    return f.read()
+        except OSError:
+            pass
+    _throttle()
+    req = urllib.request.Request(url, data=body, headers={
+        "User-Agent": UA, "Origin": "https://bet.hkjc.com",
+        "Referer": "https://bet.hkjc.com/",
+        "Content-Type": "application/json", "Accept-Encoding": "gzip"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+            status = r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read(), e.code
+    except Exception as e:
+        raise Upstream(f"request failed: {e}")
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    text = raw.decode("utf-8", "replace")
+    if status == 429 or status == 403:
+        raise Upstream(f"HTTP {status} from HKJC (rate-limited/blocked; not retrying)")
+    if status >= 400 and "errors" not in text:
+        raise Upstream(f"HTTP {status} from HKJC")
+    if not os.environ.get("HKJC_NO_CACHE") and ttl > 0:
+        try:
+            os.makedirs(os.path.dirname(_cache_path(key)), exist_ok=True)
+            with open(_cache_path(key), "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError:
+            pass
+    return text
+
+def gql(query, variables):
+    text = _fetch(GQL_URL, json.dumps({"query": query, "variables": variables}).encode())
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        raise Upstream("non-JSON response from HKJC GraphQL")
+    errs = doc.get("errors") or []
+    if errs:
+        msg = "; ".join(str(e.get("message", e)) for e in errs)
+        if "WHITELIST" in msg:
+            raise Upstream("WHITELIST_ERROR: query document stale; re-capture from current bet.hkjc.com main.*.js bundle (see docs/BREAKDOWN.md)")
+        raise Upstream(f"GraphQL error: {msg}")
+    return doc.get("data") or {}
+
+# --- validation helpers ---
+def v_date(s, required=False):
+    if s is None:
+        if required: raise BadInput("missing --date YYYY-MM-DD")
+        return None
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except ValueError:
+        raise BadInput(f"bad --date {s!r}; want YYYY-MM-DD")
+
+def v_venue(s, required=False):
+    if s is None:
+        if required: raise BadInput("missing --venue ST|HV")
+        return None
+    s = s.upper()
+    if s not in VENUES:
+        raise BadInput(f"bad --venue {s!r}; want ST (Sha Tin) or HV (Happy Valley)")
+    return s
+
+def v_race(n, required=False):
+    if n is None:
+        if required: raise BadInput("missing --race N")
+        return None
+    if not (1 <= n <= 14):
+        raise BadInput(f"bad --race {n}; want 1-14")
+    return n
+
+def v_types(s, allowed, default):
+    if not s:
+        return default
+    out = [t.strip() for t in s.split(",") if t.strip()]
+    bad = [t for t in out if t not in allowed]
+    if bad:
+        raise BadInput(f"bad odds type(s) {bad}; allowed: {','.join(allowed)}")
+    return out
+
+def today_hkt():
+    return datetime.now(HKT).date()
+
+def num(x):
+    try:
+        f = float(x)
+        return int(f) if f == int(f) else f
+    except (TypeError, ValueError):
+        return x
+
+# --- data access ---
+def race_meetings(d=None, venue=None):
+    variables = {}
+    if d: variables["date"] = d.isoformat()
+    if venue: variables["venueCode"] = venue
+    return gql(Q_RACE_MEETINGS, variables)
+
+def fixture_month(year, month):
+    """Upcoming-meeting calendar (HTML). Returns list of fixture dicts."""
+    html = _fetch(FIXTURE_URL % (year, month))
+    out = []
+    for cell in re.findall(r'<td class="calendar">(.*?)</td>', html, re.S):
+        dm = re.search(r'f_fs14">(\d+)<', cell)
+        vm = re.search(r'alt="(ST|HV)"', cell)
+        if not dm or not vm:
+            continue
+        sess = re.search(r'alt="(D|N)"', cell)
+        counts = [int(c) for c in re.findall(r'\((\d+)\)', re.sub(r'<[^>]+>', ' ', cell))]
+        try:
+            d = date(year, month, int(dm.group(1)))
+        except ValueError:
+            continue
+        out.append({"type": "fixture", "date": d.isoformat(), "venue": vm.group(1),
+                    "venue_name": VENUES[vm.group(1)],
+                    "session": {"D": "day", "N": "night"}.get(sess.group(1) if sess else "", None),
+                    "races": sum(counts) or None, "source": "racing.hkjc.com fixture calendar"})
+    return out
+
+def upcoming_fixtures(limit=6):
+    t = today_hkt()
+    fx = fixture_month(t.year, t.month)
+    nxt = date(t.year + (t.month == 12), t.month % 12 + 1, 1)
+    if len([f for f in fx if f["date"] >= t.isoformat()]) < limit:
+        fx += fixture_month(nxt.year, nxt.month)
+    return sorted([f for f in fx if f["date"] >= t.isoformat()], key=lambda f: f["date"])[:limit]
+
+def meeting_rec(m, kind="meeting"):
+    races = m.get("races") or []
+    return {"type": kind, "id": m.get("id"), "date": m.get("date"),
+            "venue": m.get("venueCode"), "venue_name": VENUES.get(m.get("venueCode")),
+            "status": m.get("status"),
+            "races": m.get("totalNumberOfRace") or len(races) or None,
+            "current_race": m.get("currentNumberOfRace"),
+            "meeting_type": m.get("meetingType"),
+            "total_investment_hkd": num(m.get("totalInvestment")),
+            "first_post": races[0].get("postTime") if races else None,
+            "last_post": races[-1].get("postTime") if races else None}
+
+def pick_meeting(data, d, venue):
+    ms = data.get("raceMeetings") or []
+    for m in ms:
+        if (d is None or m.get("date") == d.isoformat()) and (venue is None or m.get("venueCode") == venue):
+            return m
+    return ms[0] if ms and d is None else None
+
+# --- commands ---
+def cmd_status(a):
+    data = race_meetings()
+    active = [meeting_rec(m, "active_meeting") for m in (data.get("activeMeetings") or [])]
+    fx = [f for f in upcoming_fixtures(limit=6) if f["date"] > today_hkt().isoformat()]
+    draws = marksix_draws(1, "All")
+    emit({"type": "status", "reachable": True, "endpoint": "info.cld.hkjc.com/graphql/base",
+          "checked_at_hkt": datetime.now(HKT).isoformat(timespec="seconds"),
+          "active_meetings": active,
+          "next_fixture": fx[0] if fx else None,
+          "marksix_latest": draws[0] if draws else None,
+          "marksix_next_derived": next_marksix(draws[0]) if draws else None,
+          "read_only": True, "login": False, "betting": False})
+
+def cmd_meetings(a):
+    d, venue = v_date(a.date), v_venue(a.venue)
+    if d and d > today_hkt():
+        fx = [f for f in fixture_month(d.year, d.month)
+              if f["date"] == d.isoformat() and (venue is None or f["venue"] == venue)]
+        for f in fx: emit(f)
+        if not fx: diag({"note": "no fixture on that date", "date": d.isoformat()})
+        return
+    data = race_meetings(d, venue)
+    ms = data.get("raceMeetings") or []
+    shown = 0
+    for m in ms:
+        if d and m.get("date") != d.isoformat():
+            continue
+        emit(meeting_rec(m)); shown += 1
+    if d and not shown:
+        diag({"note": "no meeting found (non-raceday or too old)", "date": d.isoformat(), "venue": venue})
+    if not d:
+        for f in upcoming_fixtures(limit=a.limit or 6):
+            emit(f)
+
+def cmd_card(a):
+    d, venue, race = v_date(a.date, True), v_venue(a.venue, True), v_race(a.race, True)
+    m = pick_meeting(race_meetings(d, venue), d, venue)
+    if not m:
+        raise Upstream(f"no meeting {d} {venue} (non-raceday, future card unpublished, or too old)")
+    r = next((x for x in m.get("races") or [] if x.get("no") == race), None)
+    if not r:
+        raise BadInput(f"race {race} not in meeting {d} {venue} ({m.get('totalNumberOfRace')} races)")
+    emit({"type": "race", "date": d.isoformat(), "venue": venue, "race": race,
+          "name_en": r.get("raceName_en"), "name_ch": r.get("raceName_ch"),
+          "post_time": r.get("postTime"), "status": r.get("status"),
+          "distance_m": r.get("distance"), "class": r.get("raceClass_en"),
+          "going": r.get("go_en"), "track": (r.get("raceTrack") or {}).get("description_en"),
+          "course": (r.get("raceCourse") or {}).get("description_en"),
+          "field_size": r.get("wageringFieldSize")})
+    for rn in r.get("runners") or []:
+        emit({"type": "runner", "date": d.isoformat(), "venue": venue, "race": race,
+              "no": num(rn.get("no")), "standby_no": rn.get("standbyNo") or None,
+              "status": rn.get("status"), "horse_en": rn.get("name_en"), "horse_ch": rn.get("name_ch"),
+              "horse_code": (rn.get("horse") or {}).get("code"),
+              "jockey": (rn.get("jockey") or {}).get("name_en"),
+              "trainer": (rn.get("trainer") or {}).get("name_en"),
+              "draw": num(rn.get("barrierDrawNumber")), "weight_lb": num(rn.get("handicapWeight")),
+              "rating": num(rn.get("currentRating")), "gear": rn.get("gearInfo") or None,
+              "last6": rn.get("last6run") or None, "allowance": (rn.get("allowance") or "").strip() or None,
+              "final_position": rn.get("finalPosition") or None, "win_odds": num(rn.get("winOdds"))})
+
+def cmd_odds(a):
+    d, venue, race = v_date(a.date, True), v_venue(a.venue, True), v_race(a.race, True)
+    types = v_types(a.types, RACING_TYPES, ["WIN", "PLA"])
+    if len(types) > 6:
+        raise BadInput("max 6 --types per call (upstream pool size)")
+    variables = {"date": d.isoformat(), "venueCode": venue, "oddsTypes": types, "raceNo": race}
+    data = gql(Q_RACING_ODDS, variables)
+    ms = data.get("raceMeetings") or []
+    pools = (ms[0].get("pmPools") or []) if ms else []
+    inv = {}
+    try:
+        pdata = gql(Q_RACING_POOLS, variables)
+        pms = pdata.get("raceMeetings") or []
+        for p in (pms[0].get("poolInvs") or []) if pms else []:
+            inv[p.get("oddsType")] = p.get("investment")
+    except Upstream as e:
+        diag({"note": f"pool investment unavailable: {e}"})
+    if not pools:
+        diag({"note": "no pools returned (non-raceday/future/race not offered)", "date": d.isoformat(), "venue": venue, "race": race})
+    for p in sorted(pools, key=lambda p: types.index(p["oddsType"]) if p.get("oddsType") in types else 99):
+        odds = [{"comb": n.get("combString"), "odds": num(n.get("oddsValue")),
+                 "hot_favourite": bool(n.get("hotFavourite"))} for n in p.get("oddsNodes") or []]
+        emit({"type": "pool_odds", "date": d.isoformat(), "venue": venue, "race": race,
+              "odds_type": p.get("oddsType"), "status": p.get("status"),
+              "sell_status": p.get("sellStatus"), "last_update": p.get("lastUpdateTime"),
+              "investment_hkd": num(inv.get(p.get("oddsType"))),
+              "odds_note": "odds truncated by upstream; exact dividends via results",
+              "odds": odds})
+
+def cmd_results(a):
+    d, venue, race = v_date(a.date, True), v_venue(a.venue, True), v_race(a.race)
+    m = pick_meeting(race_meetings(d, venue), d, venue)
+    if not m:
+        raise Upstream(f"no meeting {d} {venue} (non-raceday or too old)")
+    divs = {}
+    rdata = gql(Q_RESULT_MEETINGS, {"date": d.isoformat(), "venueCode": venue,
+                "foOddsTypes": ["JKC", "TNC"], "foFilter": ["top"],
+                "resultOddsType": ["WIN","PLA","QIN","QPL","FCT","TCE","TRI","FF","QTT"]})
+    rms = rdata.get("raceMeetings") or []
+    for p in (rms[0].get("resPools") or []) if rms else []:
+        for leg_race in (p.get("leg") or {}).get("races") or []:
+            divs.setdefault(leg_race, []).append({
+                "odds_type": p.get("oddsType"),
+                "dividends": [{"comb": dv.get("winComb"), "hkd_per_10": num(dv.get("div"))}
+                              for dv in p.get("dividends") or []]})
+    races = [r for r in m.get("races") or [] if race is None or r.get("no") == race]
+    if race is not None and not races:
+        raise BadInput(f"race {race} not in meeting {d} {venue} ({m.get('totalNumberOfRace')} races)")
+    for r in races:
+        placed = sorted([rn for rn in r.get("runners") or [] if rn.get("finalPosition")],
+                        key=lambda rn: rn["finalPosition"])
+        emit({"type": "race_result", "date": d.isoformat(), "venue": venue, "race": r.get("no"),
+              "name_en": r.get("raceName_en"), "status": r.get("status"),
+              "placings": [{"pos": rn["finalPosition"], "no": num(rn.get("no")),
+                            "horse_en": rn.get("name_en"), "horse_ch": rn.get("name_ch"),
+                            "jockey": (rn.get("jockey") or {}).get("name_en"),
+                            "trainer": (rn.get("trainer") or {}).get("name_en"),
+                            "win_odds": num(rn.get("winOdds"))} for rn in placed],
+              "dividends": divs.get(r.get("no"), [])})
+
+def cmd_football(a):
+    d = v_date(a.date)
+    types = v_types(a.types, FB_TYPES, ["HAD"])
+    if len(types) > 4:
+        raise BadInput("max 4 --types per call (upstream DOWNSTREAM_SERVICE_ERROR above ~4)")
+    limit = a.limit or 20
+    if d and d < today_hkt():
+        ms, total = [], None
+        while len(ms) < min(limit, 100):  # upstream: page window >20 returns []
+            data = gql(Q_MATCH_RESULTS, {"startDate": d.isoformat(), "endDate": d.isoformat(),
+                       "startIndex": len(ms), "endIndex": len(ms) + 20, "teamId": None})
+            total = (data.get("matchNumByDate") or {}).get("total", total)
+            page = data.get("matches") or []
+            if not page:
+                break
+            ms += page
+            if total is not None and len(ms) >= total:
+                break
+        for m in ms[:limit]:
+            # resultType 1 = goals timeline; stageId 3 = half-time, 5 = full-time
+            # (2 = corners timeline, 4 = other; inferred 2027-01-01, see BREAKDOWN.md)
+            goals = [r for r in m.get("results") or [] if r.get("resultType") == 1]
+            last = next((r for r in goals if r.get("stageId") == 5), goals[-1] if goals else {})
+            ht = next((r for r in goals if r.get("stageId") == 3), {})
+            emit({"type": "football_result", "id": m.get("id"), "date": (m.get("matchDate") or "")[:10],
+                  "kickoff": m.get("kickOffTime"), "tournament": (m.get("tournament") or {}).get("name_en"),
+                  "home": (m.get("homeTeam") or {}).get("name_en"),
+                  "away": (m.get("awayTeam") or {}).get("name_en"),
+                  "home_goals": last.get("homeResult"), "away_goals": last.get("awayResult"),
+                  "ht_home_goals": ht.get("homeResult"), "ht_away_goals": ht.get("awayResult"),
+                  "payout_confirmed": last.get("payoutConfirmed")})
+        diag({"note": f"{total} matches on {d}, emitted {min(limit, len(ms))}"})
+        return
+    data = gql(Q_MATCH_LIST, {"fbOddsTypes": types, "fbOddsTypesM": types,
+               "startDate": d.isoformat() if d else None, "endDate": d.isoformat() if d else None,
+               "tournIds": None, "matchIds": None, "featuredMatchesOnly": False,
+               "frontEndIds": None, "earlySettlementOnly": False, "showAllMatch": False,
+               "startIndex": 0, "endIndex": 5})
+    ms = data.get("matches") or []
+    if d:
+        ms = [m for m in ms if (m.get("matchDate") or "")[:10] == d.isoformat()]
+    ms.sort(key=lambda m: m.get("kickOffTime") or "")
+    for m in ms[:limit]:
+        pools = []
+        for p in m.get("foPools") or []:
+            lines = []
+            for ln in p.get("lines") or []:
+                lines.append({"condition": ln.get("condition"),
+                              "odds": [{"sel": c.get("str"), "odds": num(c.get("currentOdds")),
+                                        "name": ((c.get("selections") or [{}])[0]).get("name_en")}
+                                       for c in ln.get("combinations") or []]})
+            pools.append({"odds_type": p.get("oddsType"), "status": p.get("status"), "lines": lines})
+        rr = m.get("runningResult") or {}
+        emit({"type": "football_match", "id": m.get("id"), "date": (m.get("matchDate") or "")[:10],
+              "kickoff": m.get("kickOffTime"), "status": m.get("status"),
+              "tournament": (m.get("tournament") or {}).get("name_en"),
+              "home": (m.get("homeTeam") or {}).get("name_en"), "home_ch": (m.get("homeTeam") or {}).get("name_ch"),
+              "away": (m.get("awayTeam") or {}).get("name_en"), "away_ch": (m.get("awayTeam") or {}).get("name_ch"),
+              "score": {"home": rr.get("homeScore"), "away": rr.get("awayScore")} if rr else None,
+              "pools": pools})
+    diag({"note": f"{len(ms)} matches matched, emitted {min(limit, len(ms))} (upstream ignores pagination)"})
+
+def marksix_draws(last, draw_type):
+    data = gql(Q_MARKSIX, {"lastNDraw": last, "drawType": draw_type})
+    out = []
+    for dr in data.get("lotteryDraws") or []:
+        pool = dr.get("lotteryPool") or {}
+        res = dr.get("drawResult") or {}
+        out.append({"type": "marksix_draw", "id": dr.get("id"),
+                    "draw": f"{str(dr.get('year'))[-2:]}/{int(dr.get('no')):03d}" if dr.get("no") else None,
+                    "draw_date": (dr.get("drawDate") or "")[:10], "close_time": dr.get("closeDate"),
+                    "status": dr.get("status"), "snowball": dr.get("snowballName_en") or None,
+                    "numbers": res.get("drawnNo"), "extra": res.get("xDrawnNo"),
+                    "turnover_hkd": num(pool.get("totalInvestment")),
+                    "jackpot_hkd": num(pool.get("jackpot")),
+                    "prizes": [{"division": p.get("type"),
+                                "winning_units": (p.get("winningUnit") or 0) / 10,
+                                "dividend_hkd": num(p.get("dividend"))}
+                               for p in pool.get("lotteryPrizes") or []]})
+    return out
+
+def next_marksix(latest):
+    """Derived next draw date (Tue/Thu/Sat schedule); estimate not public via this op."""
+    if not latest or not latest.get("draw_date"):
+        return None
+    d = datetime.strptime(latest["draw_date"], "%Y-%m-%d").date()
+    t = today_hkt()
+    cand = d + timedelta(days=1)
+    while cand.weekday() not in (1, 3, 5) or cand < t:  # Tue Thu Sat
+        cand += timedelta(days=1)
+    return {"type": "marksix_next_derived", "draw_date": cand.isoformat(),
+            "weekday": cand.strftime("%a"), "derived": True,
+            "note": "date derived from Tue/Thu/Sat schedule after latest result; snowball/estimated prize not exposed by public marksixResult op — verify on hkjc.com"}
+
+def cmd_marksix(a):
+    if a.last is not None and not (1 <= a.last <= 50):
+        raise BadInput("bad --last; want 1-50")
+    dtype = a.type or "All"
+    if dtype not in ("All", "Normal", "SnowBall"):
+        raise BadInput("bad --type; want All|Normal|SnowBall")
+    draws = marksix_draws(a.last or 1, dtype)
+    if draws:
+        emit(next_marksix(draws[0]))
+    for dr in draws:
+        emit(dr)
+    if not draws:
+        diag({"note": "no draws returned"})
+
+HELP = """hkjc — read-only HKJC public information (Classic 3-in-1 surfaces). No login, no betting.
+Usage: hkjc <command> [options]   (JSONL on stdout; exit 0 ok / 1 upstream / 2 bad input)
+  status                                   reachability + active meeting + next fixture + Mark Six
+  meetings [--date YYYY-MM-DD] [--venue ST|HV] [--limit N]
+                                           current meeting + upcoming fixtures; dated = that meeting/fixture
+  card --date D --venue ST|HV --race N     race + runners (horse/jockey/trainer/draw/weight/rating/gear/form)
+  odds --date D --venue ST|HV --race N [--types WIN,PLA,QIN,...]   public pool odds (read-only)
+  results --date D --venue ST|HV [--race N]  placings + exact dividends (HK$ per $10)
+  football [--date D] [--types HAD,HHA] [--limit N]  matches+odds; past date = results
+  marksix [--last N] [--type All|Normal|SnowBall]    latest draws + derived next draw date
+Env: HKJC_NO_CACHE=1, HKJC_CACHE_TTL=seconds (default 30), HKJC_CACHE_DIR.
+Venues: ST=Sha Tin, HV=Happy Valley. Odds are truncated upstream; dividends are exact."""
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(HELP); return 0
+    cmd, rest = argv[0], argv[1:]
+    p = argparse.ArgumentParser(prog=f"hkjc {cmd}", add_help=False)
+    p.add_argument("--date"); p.add_argument("--venue"); p.add_argument("--race", type=int)
+    p.add_argument("--types"); p.add_argument("--limit", type=int)
+    p.add_argument("--last", type=int); p.add_argument("--type")
+    p.add_argument("-h", "--help", action="store_true")
+    try:
+        a = p.parse_args(rest)
+    except SystemExit:
+        diag({"error": "bad arguments", "command": cmd}); return 2
+    if a.help:
+        print(HELP); return 0
+    fn = {"status": cmd_status, "meetings": cmd_meetings, "card": cmd_card,
+          "odds": cmd_odds, "results": cmd_results, "football": cmd_football,
+          "marksix": cmd_marksix}.get(cmd)
+    if not fn:
+        diag({"error": f"unknown command {cmd!r}", "commands": ["status","meetings","card","odds","results","football","marksix"]})
+        return 2
+    try:
+        fn(a)
+    except BadInput as e:
+        diag({"error": str(e), "kind": "bad_input"}); return 2
+    except Upstream as e:
+        diag({"error": str(e), "kind": "upstream"}); return 1
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
